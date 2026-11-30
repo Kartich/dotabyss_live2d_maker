@@ -12,7 +12,6 @@ Dot 离线资源维护器 使用说明
 - core\：下载、解包、转换、索引、复核等引擎脚本，彼此直接互相引用，需要整体搬运。
 - tools\：独立的验证脚本（verify_download.py），不参与界面运行。
 - settings.json / catalog_1.bin / reports\ / raw_bundles\ / resource_tables\ / catalog_asset_library\：数据与产物，都在根目录。
-- 过渡脚本\：历史脚本留档，当前版本不调用。
 
 二、界面划分
 1. “播放器维护”：给播放器使用的下载/处理、资源检查与自动修复、索引更新、公共音频整理、运行日志。

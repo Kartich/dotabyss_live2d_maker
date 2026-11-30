@@ -22,7 +22,6 @@ python -m pip install -r requirements.txt
 | `ui/` | `launch_gui.pyw` 无窗口启动器、`dot_maintainer.py` 主界面 |
 | `core/` | 下载、解包、转换、索引、复核引擎脚本，彼此直接互相引用，需整体搬运 |
 | `tools/` | 独立验证脚本，不参与界面运行 |
-| `过渡脚本/` | 历史脚本留档，当前版本不调用 |
 | `settings.json` | 运行配置，界面里改 |
 | `catalog_1.bin` | 本地 Catalog，由在线更新写入 |
 | `raw_bundles/` `catalog_asset_library/` `resource_tables/` `reports/` | 下载缓存与产物，不进仓库 |
