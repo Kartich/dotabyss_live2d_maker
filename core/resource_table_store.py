@@ -43,6 +43,23 @@ def _write_csv(path: Path, rows: list[dict]) -> None:
         writer.writerows(rows)
 
 
+def load_table_payload(path: Path) -> dict:
+    """Read a saved table JSON (current or delta) into a plain dict."""
+    path = Path(path)
+    if not path.is_file():
+        return {}
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8-sig"))
+    except Exception:
+        return {}
+    if not isinstance(payload, dict):
+        return {}
+    rows = payload.get("records")
+    if not isinstance(rows, list):
+        payload["records"] = []
+    return payload
+
+
 def save_resource_tables(records: list[dict], table_dir: Path, catalog_path: Path, *, update_delta: bool = True) -> dict:
     table_dir = Path(table_dir).expanduser().resolve()
     table_dir.mkdir(parents=True, exist_ok=True)

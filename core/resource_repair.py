@@ -8,7 +8,7 @@ import sys
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
-from tool_paths import TOOL_DIR, catalog_path, find_project_root, raw_bundles_dir, runtime_dir
+from tool_paths import TOOL_DIR, catalog_path, find_project_root, raw_bundles_dir, runtime_dir, script_path
 from resource_audit import audit_project, refresh_report_subset, print_report_diagnostics
 from parallel_utils import IO_WORKERS, workers_for
 
@@ -202,7 +202,7 @@ def repair_private(root: Path, version: str, report: dict, env: dict, workers: i
         if active_base else ['--version', version]
     )
     code=run_cmd([
-        sys.executable,str(TOOL_DIR/'run_pipeline.py'),
+        sys.executable,str(script_path('run_pipeline.py')),
         '--manifest',str(manifest),*pipeline_url_args,'--workers',str(w)
     ],root,env)
     if code!=0:

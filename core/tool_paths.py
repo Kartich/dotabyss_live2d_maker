@@ -4,7 +4,16 @@ import os
 import json
 from pathlib import Path
 
-TOOL_DIR = Path(__file__).resolve().parent
+CORE_DIR = Path(__file__).resolve().parent
+# The project root owns settings.json, catalog_1.bin, reports/, raw_bundles/ and
+# .runtime/, so every consumer of TOOL_DIR keeps working after the scripts moved
+# one level down into core/.
+TOOL_DIR = CORE_DIR.parent
+
+
+def script_path(name: str) -> Path:
+    """Resolve a sibling engine script (all engine scripts live in core/)."""
+    return CORE_DIR / name
 
 
 def find_project_root(start: Path | str | None = None) -> Path:

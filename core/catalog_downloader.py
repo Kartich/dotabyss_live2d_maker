@@ -7,8 +7,12 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import threading
 from pathlib import Path
+import net_fetch
 from tool_paths import TOOL_DIR, catalog_path, raw_bundles_dir, project_root
 from parallel_utils import IO_WORKERS, workers_for
+
+_UA = ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
+       '(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36')
 
 DEFAULT_CATALOG = catalog_path()
 DEFAULT_OUTPUT = raw_bundles_dir()
@@ -318,9 +322,10 @@ _DOWNLOAD_LOCK = threading.Lock()
 def download_one(url: str, dst: Path, retries: int = 3):
     """Download with retry, resume, and CDN path compatibility fallback.
 
-    The exact flat catalog URL is always attempted first.  HTTP 403/404 on that
-    URL immediately tries the legacy directory-expanded form for older resource
-    layouts instead of retrying the same broken URL three times.
+    Transport is delegated to :mod:`net_fetch`, which negotiates a browser TLS
+    fingerprint the CDN accepts (CloudFront rejects OpenSSL/urllib and Chrome
+    profiles).  A 403 that survives fingerprint negotiation is treated as a path
+    miss and the legacy directory-expanded URL is tried immediately.
     """
     dst.parent.mkdir(parents=True, exist_ok=True)
     if dst.exists() and dst.stat().st_size > 0:
@@ -332,21 +337,23 @@ def download_one(url: str, dst: Path, retries: int = 3):
     for candidate_index, candidate_url in enumerate(candidates):
         for attempt in range(max(1, int(retries))):
             resume_at = tmp.stat().st_size if tmp.exists() else 0
-            headers = {'User-Agent': 'Mozilla/5.0', 'Accept-Encoding': 'identity'}
+            headers = {'User-Agent': _UA, 'Accept-Encoding': 'identity',
+                       'Accept': '*/*'}
             if resume_at > 0:
                 headers['Range'] = f'bytes={resume_at}-'
-            req = urllib.request.Request(candidate_url, headers=headers)
             try:
-                with urllib.request.urlopen(req, timeout=90) as r:
-                    status = getattr(r, 'status', None) or r.getcode()
+                r = net_fetch.open_stream(candidate_url, headers=headers, timeout=90)
+                try:
+                    status = getattr(r, 'status_code', None) or getattr(r, 'status', None) or 200
                     append = resume_at > 0 and int(status) == 206
                     mode = 'ab' if append else 'wb'
                     with open(tmp, mode) as f:
-                        while True:
-                            chunk = r.read(1024 * 1024)
-                            if not chunk:
-                                break
-                            f.write(chunk)
+                        for chunk in r.iter_content(1024 * 1024):
+                            if chunk:
+                                f.write(chunk)
+                finally:
+                    try: r.close()
+                    except Exception: pass
                 if not tmp.exists() or tmp.stat().st_size <= 0:
                     raise IOError(f'empty download: {candidate_url}')
                 tmp.replace(dst)
@@ -355,7 +362,8 @@ def download_one(url: str, dst: Path, retries: int = 3):
                 return 'resumed' if resume_at and append else 'downloaded'
             except urllib.error.HTTPError as exc:
                 last_error = exc
-                # A path miss should try the alternate URL immediately.
+                # 404 is a genuine path miss; 403 here means every TLS profile
+                # was rejected, so the alternate layout is worth one shot.
                 if exc.code in (403, 404):
                     break
                 if attempt + 1 >= max(1, int(retries)):

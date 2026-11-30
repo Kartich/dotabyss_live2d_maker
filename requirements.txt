@@ -3,3 +3,4 @@ Pillow
 lz4
 soundfile
 imageio-ffmpeg
+curl_cffi>=0.17.0

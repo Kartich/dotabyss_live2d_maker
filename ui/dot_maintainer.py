@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 from __future__ import annotations
 import json
+import shutil
 import os
 import re
 import queue
@@ -12,12 +13,13 @@ from pathlib import Path
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
-from tool_paths import TOOL_DIR, catalog_path, find_project_root, raw_bundles_dir, runtime_dir
+from tool_paths import TOOL_DIR, catalog_path, find_project_root, raw_bundles_dir, runtime_dir, script_path
 from parallel_utils import IO_WORKERS, CPU_WORKERS
 from catalog_asset_tool import DEFAULT_CATALOG_URL, parse_catalog_url, build_catalog_records, character_bundle_names
-from resource_table_store import save_resource_tables
+from resource_table_store import save_resource_tables, load_table_payload, ADDED_JSON as ADDED_TABLE_JSON
+import net_fetch
 
-APP_TITLE = 'Dot 离线资源维护器 1.3'
+APP_TITLE = 'Dot 离线资源维护器'
 CONFIG_PATH = TOOL_DIR / 'settings.json'
 REPORT_DIR = TOOL_DIR / 'reports'
 CDN_GUIDE = (
@@ -68,12 +70,21 @@ class App(tk.Tk):
         self.resource_table_root_var=tk.StringVar(value=self.config_data.get('resource_table_root') or str(TOOL_DIR/'resource_tables'))
         self.extract_original_var=tk.BooleanVar(value=bool(self.config_data.get('extract_after_download', True)))
         self.include_common_var=tk.BooleanVar(value=bool(self.config_data.get('include_common_resources', True)))
+        self.proxy_var=tk.StringVar(value=str(self.config_data.get('proxy') or ''))
+        self.net_status_var=tk.StringVar(value='')
+        try:
+            net_fetch.set_proxy(self.proxy_var.get().strip() or None)
+        except Exception:
+            pass
         try: configured_workers=int(self.config_data.get('download_workers', IO_WORKERS) or IO_WORKERS)
         except Exception: configured_workers=IO_WORKERS
         self.download_workers_var=tk.IntVar(value=max(1,min(64,configured_workers)))
         try: red_blue_max=int(self.config_data.get('l2d_red_blue_max',25) or 25)
         except Exception: red_blue_max=25
         self.l2d_red_blue_max_var=tk.IntVar(value=max(0,min(40,red_blue_max)))
+        try: red_green_max=int(self.config_data.get('l2d_red_green_max',48) or 48)
+        except Exception: red_green_max=48
+        self.l2d_red_green_max_var=tk.IntVar(value=max(0,min(64,red_green_max)))
         self.resource_selected_names=set()
         self._rendering_resource_tree=False
         self.job_workspace='player'
@@ -82,9 +93,18 @@ class App(tk.Tk):
         self.resource_kind_var=tk.StringVar(value='全部类型')
         self.resource_scope_var=tk.StringVar(value='全部范围')
         self.resource_character_var=tk.StringVar(value='')
+        self.resource_character_filter_var=tk.StringVar(value='')
+        self.resource_extract_var=tk.StringVar(value='全部')
+        self.character_extract_var=tk.StringVar(value='输入 9 位人物特征 ID 后可直接获取并提取该人物。')
+        self.extracted_character_ids=set()
         self.resource_status_var=tk.StringVar(value='资源表尚未载入。')
         self.resource_records=[]
         self.resource_filtered_records=[]
+        # Delta view: the added-resource table of the last Catalog update is
+        # swapped into the table so new characters/portraits can be checked at a glance.
+        self.added_records=[]
+        self.added_meta={}
+        self._viewing_added=False
         self.resource_iid_to_record={}
         self.resource_render_index=0
         self.resource_render_generation=0
@@ -125,7 +145,9 @@ class App(tk.Tk):
             'include_common_resources':bool(self.include_common_var.get()),
             'download_workers':self._io_workers(),
             'l2d_red_blue_max':max(0,min(40,int(self.l2d_red_blue_max_var.get()))),
+            'l2d_red_green_max':max(0,min(64,int(self.l2d_red_green_max_var.get()))),
             'auto_update_index':bool(self.auto_index_var.get()),
+            'proxy':self.proxy_var.get().strip(),
         }
         try: CONFIG_PATH.write_text(json.dumps(data,ensure_ascii=False,indent=2),encoding='utf-8')
         except Exception: pass
@@ -249,6 +271,8 @@ class App(tk.Tk):
         self.audit_tab=self._scrollable_page(self.audit_page)
         self.maint_tab=self._scrollable_page(self.maint_page)
         self._download_ui(); self._audit_ui(); self._maint_ui(); self._log_ui(self.log_tab, asset=False)
+        for page in (self.download_tab,self.audit_tab,self.maint_tab):
+            self._bind_page_wheel(page)
 
         # Workspace 2: resource catalog and extraction jobs are isolated from player maintenance.
         asset_wrap=ttk.Frame(self.extract_workspace,style='Root.TFrame',padding=(6,8,6,6)); asset_wrap.pack(fill='both',expand=True)
@@ -257,51 +281,91 @@ class App(tk.Tk):
         self.asset_log_tab=ttk.Frame(self.asset_tabs,style='Root.TFrame',padding=10)
         self.asset_tabs.add(self.resource_page,text='资源表与指定下载')
         self.asset_tabs.add(self.asset_log_tab,text='提取任务日志')
-        self.resource_page_content=self._scrollable_page(self.resource_page)
+        self.resource_page_content=self._scrollable_page(self.resource_page,fill_height=True)
         self._resource_browser_ui(self.resource_page_content)
+        self._bind_page_wheel(self.resource_page_content)
         self._log_ui(self.asset_log_tab, asset=True)
 
-    def _scrollable_page(self,parent):
-        """Create a vertically scrollable notebook page for small/high-DPI displays."""
+    # Widget classes that already scroll themselves; the page canvas must not steal their wheel.
+    _SELF_SCROLLING=('Treeview','Text','Listbox')
+
+    def _scrollable_page(self,parent,fill_height=False):
+        """Wrap a page body in a vertically scrollable canvas.
+
+        Tk clips anything taller than the window instead of scrolling, so every
+        page whose content can grow (settings forms, filter cards, long help
+        text) needs a canvas carrier. The returned frame is the real page body:
+        build into it, then call ``_bind_page_wheel`` once the widgets exist.
+        """
         holder=ttk.Frame(parent,style='Root.TFrame')
         holder.pack(fill='both',expand=True)
+        holder.rowconfigure(0,weight=1); holder.columnconfigure(0,weight=1)
         canvas=tk.Canvas(holder,bg='#0b1020',highlightthickness=0,borderwidth=0)
         scroll=ttk.Scrollbar(holder,orient='vertical',command=canvas.yview)
         canvas.configure(yscrollcommand=scroll.set)
-        scroll.pack(side='right',fill='y')
-        canvas.pack(side='left',fill='both',expand=True)
+        canvas.grid(row=0,column=0,sticky='nsew'); scroll.grid(row=0,column=1,sticky='ns')
         inner=ttk.Frame(canvas,style='Root.TFrame',padding=(10,10,10,18))
         window=canvas.create_window((0,0),window=inner,anchor='nw')
 
-        def sync_region(_event=None):
+        def resize(_event=None):
             canvas.configure(scrollregion=canvas.bbox('all'))
-        def sync_width(event):
-            canvas.itemconfigure(window,width=max(1,event.width))
-        def wheel(event):
-            delta=getattr(event,'delta',0)
-            if delta:
-                canvas.yview_scroll(-1 if delta>0 else 1,'units')
-            elif getattr(event,'num',None)==4:
-                canvas.yview_scroll(-1,'units')
-            elif getattr(event,'num',None)==5:
-                canvas.yview_scroll(1,'units')
-            return 'break'
-        def bind_wheel(_event=None):
-            canvas.bind_all('<MouseWheel>',wheel)
-            canvas.bind_all('<Button-4>',wheel)
-            canvas.bind_all('<Button-5>',wheel)
-        def unbind_wheel(_event=None):
-            canvas.unbind_all('<MouseWheel>')
-            canvas.unbind_all('<Button-4>')
-            canvas.unbind_all('<Button-5>')
+            width=canvas.winfo_width()
+            if width>1: canvas.itemconfigure(window,width=width)
+            if fill_height:
+                # Pages owning an expanding widget (the resource table) need the
+                # body to fill the viewport, otherwise the widget collapses to
+                # its requested height.
+                height=canvas.winfo_height()
+                if height>1: canvas.itemconfigure(window,height=max(height,inner.winfo_reqheight()))
+                canvas.configure(scrollregion=canvas.bbox('all'))
 
-        inner.bind('<Configure>',sync_region)
-        canvas.bind('<Configure>',sync_width)
-        canvas.bind('<Enter>',bind_wheel)
-        canvas.bind('<Leave>',unbind_wheel)
-        inner.bind('<Enter>',bind_wheel)
-        inner.bind('<Leave>',unbind_wheel)
+        inner.bind('<Configure>',resize)
+        canvas.bind('<Configure>',resize)
+        inner.scroll_canvas=canvas
+        inner.scroll_bar=scroll
         return inner
+
+    def _descendants(self,widget):
+        for child in widget.winfo_children():
+            yield child
+            yield from self._descendants(child)
+
+    def _bind_page_wheel(self,widget,canvas=None):
+        """Route the wheel of every child to the page canvas.
+
+        Binding per widget (not ``bind_all``) keeps the wheel from being hijacked
+        globally: entering one page used to rebind the whole application, so the
+        table and log text boxes stopped scrolling themselves. Self-scrolling
+        widgets are skipped outright, and a page that already fits returns None
+        so the widget's own binding still runs.
+        """
+        if canvas is None:
+            canvas=getattr(widget,'scroll_canvas',None)
+        if canvas is None: return
+
+        def on_wheel(event):
+            first,last=canvas.yview()
+            if first<=0.0 and last>=1.0: return None
+            num=getattr(event,'num',None)
+            if num==4: step=-1
+            elif num==5: step=1
+            else: step=-1 if getattr(event,'delta',0)>0 else 1
+            canvas.yview_scroll(step,'units')
+            return 'break'
+
+        for w in [widget,*self._descendants(widget)]:
+            if w.winfo_class() in self._SELF_SCROLLING: continue
+            w.bind('<MouseWheel>',on_wheel)
+            w.bind('<Button-4>',on_wheel)
+            w.bind('<Button-5>',on_wheel)
+
+        def on_canvas_wheel(event):
+            # The empty margin beside the form must scroll too.
+            first,last=canvas.yview()
+            if first<=0.0 and last>=1.0: return None
+            canvas.yview_scroll(-1 if getattr(event,'delta',0)>0 else 1,'units')
+            return 'break'
+        canvas.bind('<MouseWheel>',on_canvas_wheel)
 
     def _card(self,parent,title,desc=None):
         f=ttk.Frame(parent,style='Card.TFrame',padding=14); f.pack(fill='x',pady=(0,10))
@@ -425,19 +489,38 @@ class App(tk.Tk):
         outer=ttk.Frame(parent,style='Root.TFrame',padding=10); outer.pack(fill='both',expand=True)
         head=ttk.Frame(outer,style='Root.TFrame'); head.pack(fill='x')
         ttk.Label(head,text='完整 Catalog 资源表',style='Title.TLabel').pack(side='left')
-        ttk.Label(head,text='按 Bundle 原始键检索；支持多选下载、人物关联资源集与按 Unity 内部路径提取。',style='Muted.TLabel').pack(side='left',padx=(14,0))
+        ttk.Label(head,text='先锁定人物，再一次性下载并提取。产物落 <资源库>/<人物ID>/，只含合成立绘与剧情 L2D。',style='Muted.TLabel').pack(side='left',padx=(14,0))
 
+        # Filter card: keyword / character / kind / scope / extract state.
         filters=ttk.Frame(outer,style='Card.TFrame',padding=10); filters.pack(fill='x',pady=(10,8))
-        ttk.Label(filters,text='关键字 / 人物ID / 剧情ID / Bundle 名称',style='Card.TLabel').grid(row=0,column=0,sticky='w')
-        q=ttk.Entry(filters,textvariable=self.resource_query_var,width=24); q.grid(row=1,column=0,sticky='ew',pady=(3,0))
-        ttk.Label(filters,text='资源类别',style='Card.TLabel').grid(row=0,column=1,sticky='w',padx=(10,0))
-        self.resource_kind_combo=ttk.Combobox(filters,textvariable=self.resource_kind_var,state='readonly',width=14,values=['全部类型']); self.resource_kind_combo.grid(row=1,column=1,padx=(10,0),pady=(3,0))
-        ttk.Label(filters,text='资源范围',style='Card.TLabel').grid(row=0,column=2,sticky='w',padx=(10,0))
-        self.resource_scope_combo=ttk.Combobox(filters,textvariable=self.resource_scope_var,state='readonly',width=10,values=['全部范围','公共','R18','未判定']); self.resource_scope_combo.grid(row=1,column=2,padx=(10,0),pady=(3,0))
-        ttk.Button(filters,text='筛选',command=self._apply_resource_filter).grid(row=2,column=0,sticky='w',pady=(7,0))
-        ttk.Button(filters,text='重置',command=self._reset_resource_filter).grid(row=2,column=1,sticky='w',padx=(6,0),pady=(7,0))
-        self.resource_load_button=ttk.Button(filters,text='重新载入本地 Catalog',command=lambda:self.load_resource_table(save_delta=False)); self.resource_load_button.grid(row=2,column=2,sticky='w',padx=(6,0),pady=(7,0))
+        ttk.Label(filters,text='关键字（名称 / 剧情ID / 路径）',style='Card.TLabel').grid(row=0,column=0,sticky='w')
+        ttk.Entry(filters,textvariable=self.resource_query_var,width=34).grid(row=1,column=0,sticky='ew',pady=(3,0))
+        ttk.Label(filters,text='人物ID',style='Card.TLabel').grid(row=0,column=1,sticky='w',padx=(10,0))
+        self.resource_character_filter_combo=ttk.Combobox(filters,textvariable=self.resource_character_filter_var,state='readonly',width=13,values=['全部人物']); self.resource_character_filter_combo.grid(row=1,column=1,padx=(10,0),pady=(3,0))
+        ttk.Label(filters,text='资源类别',style='Card.TLabel').grid(row=0,column=2,sticky='w',padx=(10,0))
+        self.resource_kind_combo=ttk.Combobox(filters,textvariable=self.resource_kind_var,state='readonly',width=16,values=['全部类型']); self.resource_kind_combo.grid(row=1,column=2,padx=(10,0),pady=(3,0))
+        ttk.Label(filters,text='范围',style='Card.TLabel').grid(row=0,column=3,sticky='w',padx=(10,0))
+        self.resource_scope_combo=ttk.Combobox(filters,textvariable=self.resource_scope_var,state='readonly',width=9,values=['全部范围','公共','R18','未判定']); self.resource_scope_combo.grid(row=1,column=3,padx=(10,0),pady=(3,0))
+        ttk.Label(filters,text='提取状态',style='Card.TLabel').grid(row=0,column=4,sticky='w',padx=(10,0))
+        self.resource_extract_combo=ttk.Combobox(filters,textvariable=self.resource_extract_var,state='readonly',width=9,values=['全部','未提取','已提取']); self.resource_extract_combo.grid(row=1,column=4,padx=(10,0),pady=(3,0))
+        btns=ttk.Frame(filters,style='Card.TFrame'); btns.grid(row=2,column=0,columnspan=5,sticky='w',pady=(8,0))
+        ttk.Button(btns,text='应用筛选',command=self._apply_resource_filter).pack(side='left')
+        ttk.Button(btns,text='重置筛选',command=self._reset_resource_filter).pack(side='left',padx=(6,0))
+        self.resource_load_button=ttk.Button(btns,text='重新载入本地 Catalog',command=lambda:self.load_resource_table(save_delta=False)); self.resource_load_button.pack(side='left',padx=(6,0))
+        self.added_view_button=ttk.Button(btns,text='查看本次新增',command=self.toggle_added_view,state='disabled'); self.added_view_button.pack(side='left',padx=(6,0))
         filters.columnconfigure(0,weight=1)
+
+        # Character-first action card: the primary workflow is one character at a time.
+        charcard=ttk.Frame(outer,style='Card.TFrame',padding=10); charcard.pack(fill='x',pady=(8,0))
+        ttk.Label(charcard,text='人物提取',style='Section.TLabel').grid(row=0,column=0,sticky='w')
+        ttk.Label(charcard,text='人物特征 ID（9 位）',style='Card.TLabel').grid(row=1,column=0,sticky='w',pady=(7,0))
+        ttk.Entry(charcard,textvariable=self.resource_character_var,width=14).grid(row=1,column=1,sticky='w',padx=(8,0),pady=(7,0))
+        ttk.Button(charcard,text='获取该人物全部并提取',style='Accent.TButton',command=self.download_character_resources).grid(row=1,column=2,sticky='w',padx=(8,0),pady=(7,0))
+        ttk.Button(charcard,text='仅筛选到该人物',command=self.filter_to_character).grid(row=1,column=3,sticky='w',padx=(6,0),pady=(7,0))
+        ttk.Button(charcard,text='选中该人物资源',command=self.select_character_resources).grid(row=1,column=4,sticky='w',padx=(6,0),pady=(7,0))
+        ttk.Label(charcard,textvariable=self.character_extract_var,style='CardMuted.TLabel',wraplength=980).grid(row=2,column=0,columnspan=5,sticky='w',pady=(8,0))
+        charcard.columnconfigure(5,weight=1)
+
         pagebar=ttk.Frame(outer,style='Root.TFrame'); pagebar.pack(fill='x',pady=(0,5))
         ttk.Label(pagebar,textvariable=self.resource_status_var,style='Muted.TLabel').pack(side='left',fill='x',expand=True)
         ttk.Button(pagebar,text='上一页',command=lambda:self._change_resource_page(-1)).pack(side='left',padx=(6,0))
@@ -445,13 +528,13 @@ class App(tk.Tk):
         ttk.Button(pagebar,text='下一页',command=lambda:self._change_resource_page(1)).pack(side='left')
 
         table_frame=ttk.Frame(outer,style='Root.TFrame'); table_frame.pack(fill='both',expand=True)
-        columns=('name','kind','character_ids','story_ids','downloaded')
-        self.resource_tree=ttk.Treeview(table_frame,columns=columns,show='headings',selectmode='extended',height=10)
-        headings={'name':'资源名称 / Bundle（完整名称可在下方详情查看）','kind':'资源类型','character_ids':'人物ID','story_ids':'关联剧情ID','downloaded':'已下载'}
-        widths={'name':720,'kind':190,'character_ids':115,'story_ids':135,'downloaded':78}
+        columns=('name','kind','character_ids','story_ids','downloaded','extracted')
+        self.resource_tree=ttk.Treeview(table_frame,columns=columns,show='headings',selectmode='extended',height=13)
+        headings={'name':'资源名称 / Bundle','kind':'资源类型','character_ids':'人物ID','story_ids':'剧情ID','downloaded':'已下载','extracted':'已提取'}
+        widths={'name':680,'kind':190,'character_ids':100,'story_ids':115,'downloaded':72,'extracted':72}
         for col in columns:
             self.resource_tree.heading(col,text=headings[col])
-            self.resource_tree.column(col,width=widths[col],minwidth=75,stretch=(col=='name'))
+            self.resource_tree.column(col,width=widths[col],minwidth=60,stretch=(col=='name'))
         vs=ttk.Scrollbar(table_frame,orient='vertical',command=self.resource_tree.yview)
         hs=ttk.Scrollbar(table_frame,orient='horizontal',command=self.resource_tree.xview)
         self.resource_tree.configure(yscrollcommand=vs.set,xscrollcommand=hs.set)
@@ -467,39 +550,115 @@ class App(tk.Tk):
         self.resource_detail_var=tk.StringVar(value='选择资源行后显示完整 Bundle 名称、推断路径与关联信息。')
         ttk.Label(detail,textvariable=self.resource_detail_var,style='CardMuted.TLabel',wraplength=1200,justify='left').pack(fill='x')
 
-        quick=ttk.Frame(outer,style='Card.TFrame',padding=8); quick.pack(fill='x',pady=(7,0))
-        ttk.Label(quick,text='快速选择',style='Card.TLabel').grid(row=0,column=0,sticky='w',padx=(0,8),pady=3)
-        quick_buttons=[
-            ('全选本页',self.select_current_resource_page),
-            ('全选筛选结果',self.select_all_filtered_resources),
-            ('反选筛选结果',self.invert_filtered_resources),
-            ('仅选 L2D',lambda:self.quick_select_resource_kinds(('l2d_motion','l2d_core','l2d_fade','Live2D','L2D'))),
-            ('仅选人物立绘',lambda:self.quick_select_resource_kinds(('stand','stand_helper','character_cutout','unitcutin'))),
-            ('仅选人物核心资源',self.quick_select_character_core),
-            ('清空选择',self.clear_resource_selection),
-        ]
-        for qi,(label,command) in enumerate(quick_buttons):
-            r=qi//3; c=qi%3
-            ttk.Button(quick,text=label,command=command).grid(row=r,column=c+1,sticky='ew',padx=3,pady=3)
-        for qc in range(1,4): quick.columnconfigure(qc,weight=1)
-
         actions=ttk.Frame(outer,style='Card.TFrame',padding=10); actions.pack(fill='x',pady=(8,0))
-        ttk.Label(actions,text='下载与提取方式由“设置 → 下载与提取”统一控制',style='Card.TLabel').grid(row=0,column=0,sticky='w')
-        ttk.Button(actions,text='下载选中项',style='Accent.TButton',command=self.download_selected_resources).grid(row=0,column=1,padx=(10,0),sticky='w')
+        ttk.Label(actions,text='批量操作',style='Section.TLabel').grid(row=0,column=0,sticky='w')
+        ttk.Button(actions,text='下载选中项',command=self.download_selected_resources).grid(row=0,column=1,padx=(10,0),sticky='w')
         ttk.Button(actions,text='下载当前筛选全部',command=self.download_filtered_resources).grid(row=0,column=2,padx=(6,0),sticky='w')
-        ttk.Label(actions,text='人物特征 ID（9位）',style='Card.TLabel').grid(row=1,column=0,sticky='w',pady=(9,0))
-        ttk.Entry(actions,textvariable=self.resource_character_var,width=16).grid(row=1,column=1,sticky='w',pady=(9,0),padx=(10,0))
-        ttk.Button(actions,text='下载人物完整关联集',style='Accent.TButton',command=self.download_character_resources).grid(row=1,column=2,sticky='w',padx=(6,0),pady=(9,0))
-        ttk.Label(actions,text='人物模式会先下载立绘、关联剧情、Live2D、语音等；能从剧情文本识别的 BG/BGM/SE 会加入“公共资源”。',style='CardMuted.TLabel',wraplength=980).grid(row=2,column=0,columnspan=4,sticky='w',pady=(8,0))
+        selbar=ttk.Frame(actions,style='Card.TFrame'); selbar.grid(row=1,column=0,columnspan=5,sticky='w',pady=(8,0))
+        ttk.Button(selbar,text='全选本页',command=self.select_current_resource_page).pack(side='left')
+        ttk.Button(selbar,text='全选筛选结果',command=self.select_all_filtered_resources).pack(side='left',padx=(6,0))
+        ttk.Button(selbar,text='反选筛选结果',command=self.invert_filtered_resources).pack(side='left',padx=(6,0))
+        ttk.Button(selbar,text='清空选择',command=self.clear_resource_selection).pack(side='left',padx=(6,0))
+        ttk.Label(actions,text='下载与提取策略在“设置 → 下载与提取”统一控制；人物模式不会在库里写 Unity 原始目录。',style='CardMuted.TLabel',wraplength=980).grid(row=2,column=0,columnspan=5,sticky='w',pady=(8,0))
         ttk.Label(actions,textvariable=self.resource_table_summary_var,style='CardMuted.TLabel').grid(row=3,column=0,columnspan=5,sticky='w',pady=(7,0))
+
         filebar=ttk.Frame(outer,style='Root.TFrame'); filebar.pack(fill='x',pady=(7,0))
-        ttk.Button(filebar,text='打开资源表目录',command=self.open_resource_tables).pack(side='left')
+        ttk.Button(filebar,text='打开提取目录',command=self.open_asset_library).pack(side='left')
+        ttk.Button(filebar,text='打开资源表目录',command=self.open_resource_tables).pack(side='left',padx=(6,0))
         ttk.Button(filebar,text='打开新增资源表',command=self.open_added_resource_table).pack(side='left',padx=(6,0))
+        ttk.Button(filebar,text='清理历史原始目录镜像',command=self.cleanup_legacy_mirrors).pack(side='left',padx=(6,0))
         self.selected_resource_count_var=tk.StringVar(value='已选 0 项（可跨页累积）')
         ttk.Label(filebar,textvariable=self.selected_resource_count_var,style='Muted.TLabel').pack(side='right')
         self.resource_query_var.trace_add('write',self._resource_filter_changed)
-        self.resource_kind_combo.bind('<<ComboboxSelected>>',lambda _e:self._apply_resource_filter())
-        self.resource_scope_combo.bind('<<ComboboxSelected>>',lambda _e:self._apply_resource_filter())
+        for combo in (self.resource_kind_combo,self.resource_scope_combo,self.resource_extract_combo,self.resource_character_filter_combo):
+            combo.bind('<<ComboboxSelected>>',lambda _e:self._apply_resource_filter())
+
+    def cleanup_legacy_mirrors(self):
+        """Remove legacy <id>/Assets/... dumps and loose .bin objects."""
+        # Converted packs keep their portraits and story data; only the old raw
+        # Unity path mirror and exported .bin blobs are removed here.
+        root=Path(self.asset_library_var.get().strip() or (TOOL_DIR/'catalog_asset_library')).expanduser()
+        if not root.is_absolute(): root=TOOL_DIR/root
+        if not root.is_dir():
+            return messagebox.showinfo('没有可清理目录','提取目录不存在：\n'+str(root))
+        targets=[]
+        for d in root.iterdir():
+            if not d.is_dir(): continue
+            paths=[]
+            if (d/'Assets').is_dir(): paths.append(d/'Assets')
+            paths.extend(q for q in d.glob('*.bin') if q.is_file())
+            if paths: targets.append((d,paths))
+        if not targets:
+            return messagebox.showinfo('无需清理','没有发现历史遗留的原始目录镜像或裸 .bin 对象。')
+        files=0
+        for _d,ps in targets:
+            for q in ps:
+                files += 1 if q.is_file() else sum(1 for _ in q.rglob('*') if _.is_file())
+        preview='\n'.join(d.name for d,_p in targets[:8])
+        if len(targets)>8: preview+='\n… 共 %d 个目录' % len(targets)
+        if not messagebox.askyesno('清理历史原始目录镜像',
+                                   '发现 %d 个目录仍含原始 Unity 路径镜像或裸 .bin：\n%s\n\n将删除约 %s 个文件；已转换的立绘与剧情数据不受影响。\n\n继续吗？' % (len(targets),preview,format(files,','))):
+            return
+        removed=0; failed=0
+        for d,ps in targets:
+            for q in ps:
+                try:
+                    if q.is_dir():
+                        removed+=sum(1 for _ in q.rglob('*') if _.is_file())
+                        shutil.rmtree(q)
+                    elif q.exists():
+                        q.unlink(); removed+=1
+                except Exception as exc:
+                    failed+=1; self._append('[WARN] 清理失败 %s: %s\n' % (q,exc),'error')
+            try:
+                if d.is_dir() and not any(d.iterdir()): d.rmdir()
+            except Exception: pass
+        self._append('[CLEANUP] 已删除 %s 个文件，失败 %d 项。\n' % (format(removed,','),failed),'ok')
+        self._apply_resource_filter()
+
+    def _extracted_character_ids(self):
+        """Character ids already converted in the library (no raw Unity mirror)."""
+        try:
+            root=Path(self.asset_library_var.get().strip() or (TOOL_DIR/'catalog_asset_library')).expanduser()
+            if not root.is_absolute(): root=TOOL_DIR/root
+            if not root.is_dir(): return set()
+            ids=set()
+            for p in root.iterdir():
+                if not (p.is_dir() and p.name.isdigit() and len(p.name)==9): continue
+                # A directory holding an Assets/ subtree is a legacy raw dump, not a
+                # converted character pack; treat it as not extracted.
+                if (p/'Assets').is_dir(): continue
+                # A real pack carries composited portraits and/or per-story payload.
+                portraits=[q for q in p.glob('*.png') if not q.name.startswith('thumb')]
+                # Flat packages carry <story_id>/ folders (11 digits) and no story/ wrapper.
+                stories=[q for q in p.iterdir() if q.is_dir() and re.fullmatch(r'\d{11}',q.name)]
+                if portraits or stories or (p/'story').is_dir():
+                    ids.add(p.name)
+            return ids
+        except Exception:
+            return set()
+
+    def filter_to_character(self):
+        cid=self.resource_character_var.get().strip()
+        if not re.fullmatch(r'\d{9}',cid):
+            return messagebox.showwarning('人物 ID','请输入 9 位人物特征 ID，例如 102401001。')
+        values=list(self.resource_character_filter_combo['values'])
+        if cid not in values: values.append(cid)
+        self.resource_character_filter_combo['values']=values
+        self.resource_character_filter_var.set(cid)
+        self._apply_resource_filter()
+
+    def select_character_resources(self):
+        cid=self.resource_character_var.get().strip()
+        if not re.fullmatch(r'\d{9}',cid):
+            return messagebox.showwarning('人物 ID','请输入 9 位人物特征 ID，例如 102401001。')
+        self._capture_visible_resource_selection()
+        wanted=[r.get('name','') for r in self.resource_filtered_records
+                if cid in str(r.get('character_ids','')) or any(s.startswith(cid) for s in str(r.get('story_ids','')).split())]
+        if not wanted:
+            return messagebox.showinfo('没有匹配','当前筛选结果里没有该人物的资源，请先重置筛选。')
+        self.resource_selected_names.update(x for x in wanted if x)
+        self._render_keeping_selection()
 
     def _resolve_configured_path(self,value,fallback):
         raw=str(value or '').strip()
@@ -534,9 +693,70 @@ class App(tk.Tk):
         else:
             messagebox.showinfo('尚无新增资源表','请先加载或更新 Catalog，程序会自动生成新增资源清单。')
 
+    def _added_table_path(self):
+        return self._resolve_configured_path(self.resource_table_root_var.get(),TOOL_DIR/'resource_tables')/ADDED_TABLE_JSON
+
+    def _load_added_table(self):
+        """Refresh the delta list from the last Catalog-update report."""
+        try:
+            payload=load_table_payload(self._added_table_path())
+        except Exception:
+            payload={}
+        rows=[row for row in (payload.get('records') or []) if isinstance(row,dict)]
+        self.added_records=rows
+        self.added_meta=payload
+        if hasattr(self,'added_view_button'):
+            try: self.added_view_button.configure(state='normal' if rows else 'disabled')
+            except Exception: pass
+        if not rows and self._viewing_added:
+            self._viewing_added=False
+            if hasattr(self,'added_view_button'):
+                try: self.added_view_button.configure(text='查看本次新增')
+                except Exception: pass
+        return rows
+
+    def toggle_added_view(self):
+        if not self.added_records:
+            messagebox.showinfo('尚无新增资源','上一次 Catalog 更新没有新增资源，或还没有生成新增资源表。请先更新 Catalog。')
+            return
+        self._viewing_added=not self._viewing_added
+        try:
+            self.added_view_button.configure(text='返回全部资源' if self._viewing_added else '查看本次新增')
+        except Exception: pass
+        self._refresh_resource_kind_values()
+        self.resource_page_index=0
+        self._apply_resource_filter()
+
+    def _refresh_resource_kind_values(self):
+        """Keep the kind dropdown in step with the view currently in the table."""
+        if not hasattr(self,'resource_kind_combo'): return
+        source=self._resource_source_records()
+        kinds=sorted({r.get('kind','') for r in source if r.get('kind')})
+        values=['全部类型']+kinds
+        try: self.resource_kind_combo.configure(values=values)
+        except Exception: return
+        if self.resource_kind_var.get() not in values: self.resource_kind_var.set('全部类型')
+
+    def _resource_source_records(self):
+        return self.added_records if self._viewing_added else self.resource_records
+
+    def _resource_scope_label(self):
+        return '本次新增资源 ' if self._viewing_added else 'Catalog '
+
+    def _render_keeping_selection(self):
+        """Re-render without letting the capture pass overwrite programmatic picks.
+
+        Bulk selectors add names to ``resource_selected_names`` directly, so the
+        capture step at the top of a re-render would diff them away against the
+        currently rendered rows. Skip that capture once.
+        """
+        self._rendering_resource_tree=True
+        self._render_resource_page()
+        self._update_selected_count()
+
     def select_all_filtered_resources(self):
         self.resource_selected_names.update(r.get('name','') for r in self.resource_filtered_records if r.get('name'))
-        self._render_resource_page(); self._resource_selection_changed()
+        self._render_keeping_selection()
 
     def invert_filtered_resources(self):
         for row in self.resource_filtered_records:
@@ -544,7 +764,8 @@ class App(tk.Tk):
             if not name: continue
             if name in self.resource_selected_names: self.resource_selected_names.discard(name)
             else: self.resource_selected_names.add(name)
-        self._render_resource_page(); self._resource_selection_changed()
+        self._render_keeping_selection()
+        self._resource_selection_changed()
 
     def quick_select_resource_kinds(self, needles):
         lowered=tuple(str(x).lower() for x in needles)
@@ -552,7 +773,7 @@ class App(tk.Tk):
         if not matched:
             messagebox.showinfo('没有匹配资源','当前筛选结果中没有匹配的资源类型。请先清空或调整筛选条件。'); return
         self.resource_selected_names.update(r.get('name','') for r in matched if r.get('name'))
-        self._render_resource_page(); self._resource_selection_changed()
+        self._render_keeping_selection()
         self.resource_status_var.set(f'快速选择完成：新增勾选 {len(matched):,} 条匹配资源（可跨页累积）。')
 
     def open_settings(self):
@@ -594,20 +815,34 @@ class App(tk.Tk):
 
         ttk.Label(behavior,text='下载线程数（1–64）',style='Card.TLabel').grid(row=0,column=0,sticky='w',pady=(4,9))
         ttk.Spinbox(behavior,from_=1,to=64,textvariable=self.download_workers_var,width=8).grid(row=0,column=1,sticky='w',pady=(4,9))
-        ttk.Checkbutton(behavior,text='下载后自动按 Bundle 内部原目录提取分类',variable=self.extract_original_var).grid(row=1,column=0,columnspan=2,sticky='w',pady=7)
+        ttk.Checkbutton(behavior,text='指定 Bundle 下载时按原目录提取（人物模式始终走合成提取）',variable=self.extract_original_var).grid(row=1,column=0,columnspan=2,sticky='w',pady=7)
         ttk.Checkbutton(behavior,text='人物资源提取时追踪并补齐剧情引用的公共背景 / BGM / SE',variable=self.include_common_var).grid(row=2,column=0,columnspan=2,sticky='w',pady=7)
-        ttk.Label(behavior,text='L2D 红色块蓝色阈值 B（0–40，默认 25）',style='Card.TLabel').grid(row=3,column=0,sticky='w',pady=(8,5))
-        ttk.Spinbox(behavior,from_=0,to=40,increment=1,textvariable=self.l2d_red_blue_max_var,width=8).grid(row=3,column=1,sticky='w',pady=(8,5))
-        ttk.Label(behavior,text='仅对 L2D 模型引用的贴图执行：R=255、G=0、B 不大于此值的像素设为透明。FF0018 对应 B=24。',style='CardMuted.TLabel',wraplength=760).grid(row=4,column=0,columnspan=3,sticky='w',pady=(0,8))
-        ttk.Label(behavior,text='资源表固定自动保存：每次 Catalog 更新覆盖当前表，并覆盖生成新增资源表；不保留历史备份。',style='CardMuted.TLabel',wraplength=760).grid(row=5,column=0,columnspan=3,sticky='w',pady=(8,5))
-        ttk.Label(behavior,text='资源表字段不包含 Hash 和扩展名。',style='CardMuted.TLabel').grid(row=6,column=0,columnspan=3,sticky='w')
+        ttk.Label(behavior,text='L2D 红色块绿色阈值 G（0–64，默认 48）',style='Card.TLabel').grid(row=3,column=0,sticky='w',pady=(8,5))
+        ttk.Spinbox(behavior,from_=0,to=64,increment=1,textvariable=self.l2d_red_green_max_var,width=8).grid(row=3,column=1,sticky='w',pady=(8,5))
+        ttk.Label(behavior,text='L2D 红色块蓝色阈值 B（0–40，默认 25）',style='Card.TLabel').grid(row=4,column=0,sticky='w',pady=(0,5))
+        ttk.Spinbox(behavior,from_=0,to=40,increment=1,textvariable=self.l2d_red_blue_max_var,width=8).grid(row=4,column=1,sticky='w',pady=(0,5))
+        ttk.Label(behavior,text='仅对 L2D 模型引用的贴图执行：R>=250、G 不大于绿色阈值、B 不大于蓝色阈值的像素设为透明。默认 48/25 覆盖 FF0000、FF0018、FF2D00 这一族，同时不会吃掉 255,86,41 这类正常红橙美术色。',style='CardMuted.TLabel',wraplength=760).grid(row=5,column=0,columnspan=3,sticky='w',pady=(0,8))
+        ttk.Label(behavior,text='资源表固定自动保存：每次 Catalog 更新覆盖当前表，并覆盖生成新增资源表；不保留历史备份。',style='CardMuted.TLabel',wraplength=760).grid(row=6,column=0,columnspan=3,sticky='w',pady=(8,5))
+        ttk.Label(behavior,text='资源表字段不包含 Hash 和扩展名。',style='CardMuted.TLabel').grid(row=7,column=0,columnspan=3,sticky='w')
 
-        ttk.Checkbutton(player,text='播放器资源处理后自动更新索引',variable=self.auto_index_var).grid(row=0,column=0,sticky='w',pady=(4,10))
+        netbox=ttk.Frame(behavior,style='Card.TFrame',padding=10); netbox.grid(row=8,column=0,columnspan=3,sticky='ew',pady=(14,4))
+        ttk.Label(netbox,text='下载代理（留空则自动读取系统代理；格式 127.0.0.1:7890）',style='Card.TLabel').grid(row=0,column=0,sticky='w')
+        ttk.Entry(netbox,textvariable=self.proxy_var,width=30).grid(row=1,column=0,sticky='w',pady=(4,6))
+        ttk.Button(netbox,text='检测下载通道',command=self.check_download_channel).grid(row=1,column=1,sticky='w',padx=(10,0),pady=(4,6))
+        ttk.Label(netbox,textvariable=self.net_status_var,style='CardMuted.TLabel',wraplength=740,justify='left').grid(row=2,column=0,columnspan=2,sticky='w')
+        behavior.columnconfigure(0,weight=1)
+        self._refresh_net_status()
+
+        chk=ttk.Checkbutton(player,text='播放器资源处理后自动更新索引',variable=self.auto_index_var); chk.grid(row=0,column=0,sticky='w',pady=(4,10))
         ttk.Label(player,text='播放器根目录需包含 data_r18_all；独立人物资源提取不依赖此目录。',style='CardMuted.TLabel',wraplength=760).grid(row=1,column=0,sticky='w')
 
         bottom=ttk.Frame(outer,style='Root.TFrame'); bottom.pack(fill='x',pady=(10,0))
         ttk.Button(bottom,text='保存设置',style='Accent.TButton',command=lambda:self._save_settings_window(win)).pack(side='right')
         ttk.Button(bottom,text='关闭',command=win.destroy).pack(side='right',padx=(0,8))
+        # Wire the wheel after every widget exists: the settings forms are taller
+        # than the window, and Tk clips instead of scrolling on its own.
+        for page in (paths,behavior,player):
+            self._bind_page_wheel(page)
         self._parse_catalog_url(show_error=False)
 
     def _save_settings_window(self,win):
@@ -625,10 +860,47 @@ class App(tk.Tk):
             if not 0<=red_blue_max<=40: raise ValueError
         except Exception:
             messagebox.showwarning('L2D 红色块阈值无效','B 阈值范围为 0–40，默认值为 25。',parent=win); return
+        try:
+            red_green_max=int(self.l2d_red_green_max_var.get())
+            if not 0<=red_green_max<=64: raise ValueError
+        except Exception:
+            messagebox.showwarning('L2D 红色块阈值无效','G 阈值范围为 0–64，默认值为 48。',parent=win); return
         self._save_config()
         self.resource_table_summary_var.set(f'资源表目录：{self._resolve_configured_path(self.resource_table_root_var.get(),TOOL_DIR/"resource_tables")}')
         win.destroy()
         self._append('[设置] 已保存，后续任务将使用新配置。\n','ok')
+
+    def check_download_channel(self):
+        """Probe the CDN so the TLS-fingerprint state is visible before a big job."""
+        url=self.catalog_url_var.get().strip()
+        try: parsed=parse_catalog_url(url)
+        except Exception: parsed=None
+        if not parsed:
+            self.net_status_var.set('先填写完整的 catalog_1.bin 地址，再检测。'); return
+        self.proxy_var.set(self.proxy_var.get().strip())
+        net_fetch.set_proxy(self.proxy_var.get().strip() or None)
+        self.net_status_var.set('正在检测（会依次尝试 Safari / Firefox / Chrome 的 TLS 指纹）…')
+        probe_url=parsed['base_url']+'catalog_1.bin'
+        def work():
+            try:
+                resp=net_fetch.open_stream(probe_url,headers={'Accept-Encoding':'identity'},timeout=40)
+                try: first=next(iter(resp.iter_content(4096)),b'')
+                finally:
+                    try: resp.close()
+                    except Exception: pass
+                status=resp.status_code
+                text=(f'可用。TLS 指纹={net_fetch.active_impersonate() or "未探测"}，'
+                      f'代理={net_fetch.system_proxy() or "直连"}，HTTP {status}，首包 {len(first)}B。')
+            except Exception as exc:
+                text=f'不可用：{exc}。检查代理是否在运行，或换一条网络再试。'
+            self.log_queue.put(('__net_probe__',text))
+        threading.Thread(target=work,daemon=True).start()
+
+    def _refresh_net_status(self):
+        try:
+            self.net_status_var.set('当前通道：'+net_fetch.describe())
+        except Exception:
+            pass
 
     def choose_asset_library(self):
         current=Path(self.asset_library_var.get() or 'catalog_asset_library').expanduser()
@@ -652,6 +924,8 @@ class App(tk.Tk):
         self.resource_query_var.set('')
         self.resource_kind_var.set('全部类型')
         self.resource_scope_var.set('全部范围')
+        if hasattr(self,'resource_extract_var'): self.resource_extract_var.set('全部')
+        if hasattr(self,'resource_character_filter_var'): self.resource_character_filter_var.set('全部人物')
         self._apply_resource_filter()
 
     def _load_resource_table_on_startup(self):
@@ -690,10 +964,20 @@ class App(tk.Tk):
         query=self.resource_query_var.get().strip().lower()
         kind=self.resource_kind_var.get()
         scope=self.resource_scope_var.get()
+        cid_filter=self.resource_character_filter_var.get().strip() if hasattr(self,'resource_character_filter_var') else ''
+        if cid_filter in ('','全部人物'): cid_filter=''
+        extract_state=self.resource_extract_var.get() if hasattr(self,'resource_extract_var') else '全部'
+        self.extracted_character_ids=self._extracted_character_ids()
         filtered=[]
-        for record in self.resource_records:
+        for record in self._resource_source_records():
             if kind not in ('','全部类型') and record['kind']!=kind: continue
             if scope not in ('','全部范围') and record['scope']!=scope: continue
+            if cid_filter:
+                chars=str(record.get('character_ids','')).split()
+                stories=str(record.get('story_ids','')).split()
+                if cid_filter not in chars and not any(s.startswith(cid_filter) for s in stories): continue
+            if extract_state=='已提取' and self._extract_state_text(record)!='已提取': continue
+            if extract_state=='未提取' and self._extract_state_text(record)=='已提取': continue
             if query:
                 hay=' '.join(str(record.get(k,'')) for k in ('name','kind','base_kind','scope','family','character_ids','story_ids','source_path','token')).lower()
                 if query not in hay: continue
@@ -718,7 +1002,7 @@ class App(tk.Tk):
         end=min(start+self.resource_page_size,total)
         self.resource_page_records=self.resource_filtered_records[start:end]
         self.resource_page_var.set(f'第 {self.resource_page_index+1} / {page_count} 页')
-        self.resource_status_var.set(f'Catalog 总计 {len(self.resource_records):,} 条；当前筛选 {total:,} 条；本页 {len(self.resource_page_records):,} 条。')
+        self.resource_status_var.set(f'{self._resource_scope_label()}总计 {len(self._resource_source_records()):,} 条；当前筛选 {total:,} 条；本页 {len(self.resource_page_records):,} 条。')
         self._insert_resource_batch(gen)
 
     def _change_resource_page(self, delta):
@@ -732,13 +1016,14 @@ class App(tk.Tk):
     def _insert_resource_batch(self,generation):
         if generation!=self.resource_render_generation: return
         end=min(self.resource_render_index+250,len(self.resource_page_records))
-        cols=('name','kind','character_ids','story_ids','downloaded')
+        cols=('name','kind','character_ids','story_ids','downloaded','extracted')
         base_idx=self.resource_page_index*self.resource_page_size
+        extracted=self.extracted_character_ids
         for local_idx in range(self.resource_render_index,end):
             rec=self.resource_page_records[local_idx]
             global_idx=base_idx+local_idx
             iid=f'resource_{global_idx}'
-            vals=tuple(rec.get(c,'') for c in cols)
+            vals=tuple(rec.get(c,'') for c in cols[:5])+(self._extract_state_text(rec,extracted),)
             self.resource_tree.insert('','end',iid=iid,values=vals)
             self.resource_iid_to_record[iid]=rec
             if rec.get('name') in self.resource_selected_names:
@@ -748,7 +1033,7 @@ class App(tk.Tk):
             self.resource_render_after=self.after(1,lambda:self._insert_resource_batch(generation))
         else:
             self._rendering_resource_tree=False
-            self.resource_status_var.set(f'Catalog 总计 {len(self.resource_records):,} 条；筛选匹配 {len(self.resource_filtered_records):,} 条；当前第 {self.resource_page_index+1} 页显示 {len(self.resource_page_records):,} 条。')
+            self.resource_status_var.set(f'{self._resource_scope_label()}总计 {len(self._resource_source_records()):,} 条；筛选匹配 {len(self.resource_filtered_records):,} 条；当前第 {self.resource_page_index+1} 页显示 {len(self.resource_page_records):,} 条。')
             self.resource_render_after=None
             self._update_selected_count()
 
@@ -760,6 +1045,14 @@ class App(tk.Tk):
             self.resource_detail_var.set('名称：'+str(rec.get('name',''))+'  |  类型：'+str(rec.get('kind',''))+'  |  路径推断：'+str(rec.get('source_path','')))
             self.resource_tree.selection_set(iid)
             self.resource_tree.focus(iid)
+
+    def _extract_state_text(self,rec,extracted_ids=None):
+        """Human-readable extraction state for one catalog row."""
+        cid=(rec.get('character_ids','') or '').split()
+        if not cid: return '—'
+        ids=extracted_ids if extracted_ids is not None else self.extracted_character_ids
+        if any(c in ids for c in cid): return '已提取'
+        return '未提取'
 
     def _capture_visible_resource_selection(self):
         if not hasattr(self,'resource_tree') or self._rendering_resource_tree:
@@ -795,7 +1088,7 @@ class App(tk.Tk):
             if any(token in kind for token in ('l2d','live2d','立绘','stand','spine')) or any(token in name for token in ('charastand','l2d','live2d','general-spine','dotnovelcharaicon')):
                 wanted.append(rec.get('name',''))
         self.resource_selected_names.update(x for x in wanted if x)
-        self._render_resource_page(); self._update_selected_count()
+        self._render_keeping_selection()
 
     def _update_selected_count(self):
         if hasattr(self,'selected_resource_count_var'):
@@ -846,20 +1139,17 @@ class App(tk.Tk):
             name_file=runtime_dir()/'catalog_selected_names.json'
             name_file.write_text(json.dumps({'names':list(names)},ensure_ascii=False,indent=2),encoding='utf-8')
             cmd += ['--names-file',name_file]
-        # Character export must use the canonical resource-maintainer pipeline below.
-        # Avoid a duplicate generic UnityPy dump (Assets/.../原始目录) which caused
-        # bloated output trees and left raw objects unconverted.
-        if character_id and self.extract_original_var.get():
-            cmd.append('--no-extract')
-        elif not self.extract_original_var.get():
+        # Character mode extracts metadata only (TextAsset scripts) to resolve story
+        # dependencies; nothing is written under the library from this step. The
+        # conversion stage below produces <library>/<character_id>/... exclusively.
+        if not character_id and not self.extract_original_var.get():
             cmd.append('--no-extract')
         if not self.include_common_var.get(): cmd.append('--no-common')
         self._save_config()
         commands=[(cmd,{0})]
-        if character_id and self.extract_original_var.get():
-            conversion_root=output/character_id
+        if character_id:
             manifest=raw/'.dot_runtime'/('manifest_character_'+character_id+'.json')
-            pipeline_cmd=self._py('run_character_conversion.py','--manifest',manifest,'--raw-dir',raw,'--output-root',conversion_root,'--base-url',parsed['base_url'],'--workers',str(self._io_workers()),'--red-blue-max',str(max(0,min(40,int(self.l2d_red_blue_max_var.get())))))
+            pipeline_cmd=self._py('run_character_conversion.py','--manifest',manifest,'--raw-dir',raw,'--output-root',output,'--base-url',parsed['base_url'],'--workers',str(self._io_workers()),'--red-blue-max',str(max(0,min(40,int(self.l2d_red_blue_max_var.get())))),'--red-green-max',str(max(0,min(64,int(self.l2d_red_green_max_var.get())))))
             commands.append((pipeline_cmd,{0}))
         label=(f'人物 {character_id} 关联资源下载、提取与转换' if character_id else f'指定 Bundle 下载 {len(names)} 项')
         self.run_commands(commands,label,callback=lambda:self.load_resource_table(save_delta=False))
@@ -872,7 +1162,7 @@ class App(tk.Tk):
     def download_filtered_resources(self):
         names=[r['name'] for r in self.resource_filtered_records]
         if not names: return messagebox.showwarning('没有匹配资源','请先加载 Catalog 并设置筛选条件。')
-        if not messagebox.askyesno('下载筛选结果',f'当前筛选匹配 {len(names):,} 个 Bundle。将逐一下载'+('并按原目录提取。' if self.extract_original_var.get() else '。')+'\n\n继续吗？'):
+        if not messagebox.askyesno('下载筛选结果',f'当前筛选匹配 {len(names):,} 个 Bundle。将逐一下载'+('并按原目录提取。' if self.extract_original_var.get() else '（不提取，只入缓存）。')+'\n\n继续吗？'):
             return
         self._run_catalog_resource_job(names=names)
 
@@ -887,8 +1177,10 @@ class App(tk.Tk):
         if not matches:
             return messagebox.showinfo('未找到资源',f'Catalog 中没有找到人物 {cid} 的可识别资源。')
         text=f'人物特征 ID：{cid}\n初步匹配 Bundle：{len(matches):,}\n关联剧情 ID：{len(story_ids):,}\n\n'
-        text+='将下载人物立绘、剧情、Live2D、语音及可识别的关联资源。若提取后能从剧情文本读出公共 BG/BGM/SE 编号，也会自动追加下载并归档到人物“公共资源”及共享公共池。\n\n继续吗？'
-        if not messagebox.askyesno('下载人物完整关联资源',text): return
+        text+='将下载该人物的立绘、剧情脚本、Live2D 与语音，并把合成好的立绘和剧情 L2D 输出到 <资源库>/'+cid+'/。\n不会写出 Unity 原始目录，也不会重复保存 bundle。\n'
+        text+='\n继续吗？'
+        if not messagebox.askyesno('获取并提取该人物',text): return
+        self.character_extract_var.set(f'正在处理人物 {cid}：下载 → 合成立绘 → 输出剧情 L2D。')
         self._run_catalog_resource_job(character_id=cid)
 
     def choose_project(self):
@@ -933,7 +1225,7 @@ class App(tk.Tk):
         raw=self.ids_text.get('1.0','end').replace('，',',').replace('\n',',').replace(' ',',')
         return [x.strip() for x in raw.split(',') if x.strip()]
 
-    def _py(self,name,*args): return [sys.executable,str(TOOL_DIR/name),*map(str,args)]
+    def _py(self,name,*args): return [sys.executable,str(script_path(name)),*map(str,args)]
 
     def list_matches(self):
         root=self._validate(True,False); ids=self._ids()
@@ -1155,6 +1447,7 @@ class App(tk.Tk):
                 item=self.log_queue.get_nowait()
                 if item[0]=='__done__':
                     code,cb=item[1],item[2]; self.running=False; self.busy.stop(); self.status_var.set('完成' if code==0 else f'结束（代码 {code}）')
+                    if self.job_workspace=='assets': self.character_extract_var.set('就绪：输入 9 位人物特征 ID 后可直接获取并提取该人物。' if code==0 else f'上一次人物任务结束（代码 {code}），详情见提取任务日志。')
                     if code==0:
                         self.progress_value.set(100); self.progress_percent_var.set('100%'); self.progress_stage_var.set('完成')
                         if self.progress_detail_var.get() in ('正在启动任务…',''):
@@ -1167,6 +1460,10 @@ class App(tk.Tk):
                         except Exception as exc: self._append(f'[WARN] 完成回调失败: {exc}\n','error')
                     elif cb and code!=0:
                         self._append('[WARN] 任务未成功结束，已跳过完成回调，未刷新资源表。\n','error')
+                elif item[0]=='__net_probe__':
+                    text=str(item[1] or '')
+                    self.net_status_var.set(text)
+                    self._append(f'[网络] {text}\n','ok' if text.startswith('可用') else 'error')
                 elif item[0]=='__resource_loaded__':
                     self.resource_loading=False
                     try: self.resource_load_button.configure(state='normal')
@@ -1182,6 +1479,8 @@ class App(tk.Tk):
                         if hasattr(self,'resource_kind_combo'):
                             self.resource_kind_combo.configure(values=['全部类型']+kinds)
                         if self.resource_kind_var.get() not in (['全部类型']+kinds): self.resource_kind_var.set('全部类型')
+                        self._load_added_table()
+                        self._refresh_resource_kind_values()
                         self._apply_resource_filter()
                         if saved:
                             if saved.get('delta_updated'):

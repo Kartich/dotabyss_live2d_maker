@@ -28,6 +28,7 @@ from catalog_downloader import (
 )
 from resource_classifier import classify_bundle
 from parallel_utils import IO_WORKERS, workers_for
+import net_fetch
 
 DEFAULT_CATALOG_URL = 'https://api.abyss-prod-r18.dotabyss.dmmgames.com/resources/webgl/r18/aas/12394/aa/catalog_1.bin'
 
@@ -58,16 +59,21 @@ def download_catalog(url: str, destination: Path) -> dict:
     destination.parent.mkdir(parents=True, exist_ok=True)
     tmp = destination.with_suffix(destination.suffix + '.download.part')
     try:
-        req = urllib.request.Request(url, headers={
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131 Safari/537.36',
+        headers = {
+            'User-Agent': ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
+                           '(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'),
+            'Accept': '*/*',
             'Accept-Encoding': 'identity',
-        })
-        with urllib.request.urlopen(req, timeout=90) as response, tmp.open('wb') as f:
-            while True:
-                chunk = response.read(1024 * 1024)
-                if not chunk:
-                    break
-                f.write(chunk)
+        }
+        resp = net_fetch.open_stream(url, headers=headers, timeout=90)
+        try:
+            with tmp.open('wb') as f:
+                for block in resp.iter_content(1024 * 1024):
+                    if block:
+                        f.write(block)
+        finally:
+            try: resp.close()
+            except Exception: pass
         if not tmp.is_file() or tmp.stat().st_size < 1024:
             raise RuntimeError('下载内容过小，不像有效的 Catalog。')
         names = extract_bundle_names(tmp)
@@ -414,9 +420,62 @@ def _write_asset(data, obj, target_base: Path) -> list[Path]:
     return written
 
 
+def _text_asset_payload(data) -> str:
+    """Return a TextAsset's text as str.
+
+    UnityPy exposes the payload as ``m_Script`` on this build; older call sites
+    used ``script``. Accept both, plus bytes payloads that need decoding.
+    """
+    for attr in ('script', 'm_Script'):
+        payload = getattr(data, attr, None)
+        if isinstance(payload, str):
+            return payload
+        if isinstance(payload, (bytes, bytearray)):
+            try:
+                return bytes(payload).decode('utf-8-sig', errors='ignore')
+            except Exception:
+                continue
+    return ''
+
+
+def read_bundle_texts(bundle_path: Path) -> list[str]:
+    """Read TextAsset payloads from a bundle without writing anything to disk.
+
+    Story scripts are the only reason the download step ever needs to look inside
+    a bundle: they name the BG/BGM/SE a story depends on. Doing this without
+    exporting keeps the resource library free of a Unity path mirror.
+    """
+    try:
+        import UnityPy
+    except ImportError as exc:
+        raise RuntimeError('缺少 UnityPy。请在程序目录运行：python -m pip install -r requirements.txt') from exc
+    texts: list[str] = []
+    try:
+        env = UnityPy.load(str(bundle_path))
+    except Exception:
+        return texts
+    for obj in getattr(env, 'objects', []) or []:
+        try:
+            if (getattr(getattr(obj, 'type', None), 'name', '') or '') != 'TextAsset':
+                continue
+            data = obj.read()
+            payload = _text_asset_payload(data)
+            if payload:
+                texts.append(payload)
+        except Exception:
+            continue
+    return texts
+
+
 def extract_bundle(bundle_path: Path, export_root: Path, target_rel: Path, *, character_id: str | None = None,
-                   mirror_common_root: Path | None = None, collect_text: bool = False) -> tuple[list[dict], list[str]]:
-    """Extract a bundle, preserving Unity container paths whenever available."""
+                   mirror_common_root: Path | None = None, collect_text: bool = False,
+                   collect_only: bool = False) -> tuple[list[dict], list[str]]:
+    """Extract a bundle, preserving Unity container paths whenever available.
+
+    ``collect_only`` returns only the TextAsset payloads and writes no files.
+    """
+    if collect_only:
+        return [], read_bundle_texts(bundle_path)
     try:
         import UnityPy
     except ImportError as exc:
@@ -448,11 +507,8 @@ def extract_bundle(bundle_path: Path, export_root: Path, target_rel: Path, *, ch
             cp_list = container_by_path_id.get(int(getattr(obj, 'path_id', 0)), [])
             source_paths = cp_list or [str(fallback_hint)]
             if typ == 'TextAsset':
-                payload = getattr(data, 'script', None)
-                if isinstance(payload, str): texts.append(payload)
-                elif payload is not None:
-                    try: texts.append(bytes(payload).decode('utf-8-sig', errors='ignore'))
-                    except Exception: pass
+                payload = _text_asset_payload(data)
+                if payload: texts.append(payload)
             for cp in source_paths:
                 source_rel = _safe_rel(cp if cp_list else str(fallback_hint))
                 if cp_list:
@@ -530,7 +586,12 @@ def perform_download(*, catalog: Path, base_url: str, output_dir: Path, export_r
     # folder when those resources were resolved from that character's stories.
     def target_for(name: str) -> tuple[Path, Path | None]:
         low = name.lower()
-        linked = (character_id in _character_ids(name)) or any(s.startswith(character_id) for s in _story_ids(name))
+        # ``character_id`` is None for ordinary "selected bundles" downloads, so
+        # every prefix test has to be guarded; an unguarded startswith(None)
+        # aborts the whole extraction phase as soon as a story bundle shows up.
+        linked = bool(character_id) and (
+            character_id in _character_ids(name)
+            or any(s.startswith(character_id) for s in _story_ids(name)))
         # The scope says who can access the bundle, not whether the bundle is
         # globally shared. Only generic background/audio dependencies are copied
         # into the shared pool; character/story-specific common-scope bundles stay
@@ -566,14 +627,20 @@ def perform_download(*, catalog: Path, base_url: str, output_dir: Path, export_r
             import UnityPy  # noqa: F401
         except ImportError as exc:
             raise RuntimeError('Bundle 已下载，但无法提取：缺少 UnityPy。请运行 python -m pip install -r requirements.txt') from exc
+        # Character mode never writes Unity container paths. The library must only
+        # receive <character_id>/<portraits|story|thumb>, which the conversion stage
+        # produces; here we only read the scripts to resolve public dependencies.
+        collect_only = bool(character_id)
+        stage_label = '解析剧情依赖' if collect_only else '按原目录提取'
         for i, name in enumerate(successful, 1):
             bundle = output_dir / name
             dest_rel, mirror_rel = target_for(name)
             mirror_root = mirror_rel if mirror_rel is not None else None
-            result, texts = extract_bundle(bundle, export_root, dest_rel, character_id=character_id, mirror_common_root=mirror_root)
+            result, texts = extract_bundle(bundle, export_root, dest_rel, character_id=character_id,
+                                           mirror_common_root=mirror_root, collect_only=collect_only)
             exported_rows.extend(result); script_texts.extend(texts)
             print(f'[EXTRACT] [{i}/{len(successful)}] {name}: objects={len(result)}', flush=True)
-            print('@@DOT_PROGRESS\t' + json.dumps({'percent':70 + 25*i/max(1,len(successful)), 'stage':'按原目录提取', 'detail':name, 'current':i, 'total':len(successful)}, ensure_ascii=False), flush=True)
+            print('@@DOT_PROGRESS\t' + json.dumps({'percent':70 + 25*i/max(1,len(successful)), 'stage':stage_label, 'detail':name, 'current':i, 'total':len(successful)}, ensure_ascii=False), flush=True)
 
     # When a character group is requested, read the downloaded scripts and resolve
     # their public BG/BGM/SE dependencies. These common bundles are added to the

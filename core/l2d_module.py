@@ -11,6 +11,7 @@ Bundles with the same character ID are merged into one output folder.
 import json, math, os, re, struct, zlib, shutil, zipfile, hashlib, sys
 from pathlib import Path
 from tool_paths import project_root
+import red_key
 from PIL import Image
 from parse_anim import parse_sf, make_tree, read_node
 from read_anim_exact import read_anim
@@ -683,16 +684,11 @@ def convert_motion(clip, hash_to_id, path_to_id=None, fade_data=None):
     return motion, sorted(set(str(x) for x in missing if x)), bool(curves)
 
 def remove_pure_red_background_exact(pil_image, out_png_path):
-    # This is the user's supplied script's predicate verbatim:
-    # R=255, G=0, B<=5 becomes transparent; all other pixels retain RGBA.
-    img = pil_image.convert('RGBA')
-    datas = list(img.getdata())
-    new_data = [
-        (0, 0, 0, 0) if (r == 255 and g == 0 and b <= 5) else (r, g, b, a)
-        for r, g, b, a in datas
-    ]
-    removed = sum(1 for old, new in zip(datas, new_data) if old != new)
-    img.putdata(new_data)
+    # Key colour is red-family: R>=250, G<=48, B<=25.  Older resources used
+    # ff0005 (G=0); 13254+ raises it to ff2d00 (G=45), so the wedge is widened
+    # just enough to swallow both without touching normal red-orange art
+    # such as (255,86,41).
+    img, removed = red_key.strip_red_block(pil_image)
     Path(out_png_path).parent.mkdir(parents=True, exist_ok=True)
     img.save(out_png_path, 'PNG')
     return removed
@@ -842,11 +838,8 @@ def extract_runtime_assets(bundle_paths):
 
 
 def exact_red_remove(img: Image.Image):
-    data = list(img.convert('RGBA').getdata())
-    out = [(0,0,0,0) if (r == 255 and g == 0 and b <= 5) else (r,g,b,a) for r,g,b,a in data]
-    x = Image.new('RGBA', img.size)
-    x.putdata(out)
-    return x
+    cleaned, _removed = red_key.strip_red_block(img)
+    return cleaned
 
 
 def recount_motion(motion):

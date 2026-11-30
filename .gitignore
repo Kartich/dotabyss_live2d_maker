@@ -1,0 +1,41 @@
+# ===== 下载的 Bundle 与导出的资源（仓库不带产物）=====
+raw_bundles/
+catalog_asset_library/
+.dot_workspaces/
+_verify_bundles/
+
+# ===== Catalog 与资源表（可由在线更新重新生成，体积动辄几十 MB）=====
+catalog_1.bin
+catalog_1.bin.*
+resource_tables/
+reports/
+
+# ===== 运行期产物 =====
+.runtime/
+.dot_runtime/
+logs/
+*.log
+*.part
+*.tmp
+*.bak
+*.bak_*
+*.probe_backup
+gui_error.log
+launcher_error.log
+_verify_catalog_*.bin
+
+# ===== Python =====
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+build/
+dist/
+
+# ===== 编辑器 / 系统 =====
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini

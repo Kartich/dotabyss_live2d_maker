@@ -9,6 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from l2d_motion_resolver import is_runtime_reset, resolve_trigger
 from tool_paths import project_root, raw_bundles_dir
+import red_key
 from parallel_utils import CPU_WORKERS, workers_for
 from typing import Any, Dict, List, Optional, Tuple
 from collections import Counter, defaultdict
@@ -230,18 +231,10 @@ def transcode_bgm_to_ogg(payload: bytes, output_path: Path) -> bool:
 
 def remove_pure_red_background_pillow(pil_image, out_png_path, force_overwrite=True):
     try:
-        img = pil_image.convert("RGBA")
-        datas = img.getdata()
-        
-        new_data = [
-            (0, 0, 0, 0) if (r == 255 and g == 0 and b <= 5) else (r, g, b, a) 
-            for r, g, b, a in datas
-        ]
-        
-        img.putdata(new_data)
+        img, _removed = red_key.strip_red_block(pil_image)
         out_path = Path(out_png_path)
         os.makedirs(out_path.parent, exist_ok=True)
-        
+
         if force_overwrite and out_path.exists():
             try:
                 out_path.unlink()

@@ -28,7 +28,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from pathlib import Path
 from parallel_utils import IO_WORKERS, workers_for
-from tool_paths import TOOL_DIR, raw_bundles_dir, runtime_dir
+from tool_paths import TOOL_DIR, raw_bundles_dir, runtime_dir, script_path
 STORY_ID_RE = re.compile(r"hmr_(\d{11})", re.I)
 PROGRESS_PREFIX = "@@DOT_PROGRESS\t"
 
@@ -353,7 +353,7 @@ def repair(root: Path, catalog: Path, version: str, classified, rows, download_w
         env=os.environ.copy(); env['PYTHONUNBUFFERED']='1'
         emit_progress(60,'提取并分类剧情资源',f'本次精确处理 {len(rows_manifest)} 个 Bundle，不扫描历史缓存')
         cmd=[
-            sys.executable,'-u',str(TOOL_DIR/'run_pipeline.py'),
+            sys.executable,'-u',str(script_path('run_pipeline.py')),
             '--manifest',str(manifest),
         ]
         # Keep URL configuration intact across the subprocess boundary. Passing an
@@ -373,7 +373,7 @@ def repair(root: Path, catalog: Path, version: str, classified, rows, download_w
     emit_progress(89, "更新索引", "根据补充后的 story.json 同步剧情/BGM/SE/缩略图索引")
     print("\n[FULL] rebuilding story/audio/thumb indexes ...", flush=True)
     env=os.environ.copy(); env['PYTHONUNBUFFERED']='1'
-    cmd = [sys.executable, "-u", str(TOOL_DIR / "maintenance_tool.py"), "--root", str(root), "--action", "index"]
+    cmd = [sys.executable, "-u", str(script_path("maintenance_tool.py")), "--root", str(root), "--action", "index"]
     code = _stream_process(cmd, cwd=root, env=env, progress_base=89, progress_span=5, stage="更新索引", detail_prefix="索引")
     if code != 0:
         failures.append({"reason": "index-update-failed", "exitCode": code})
