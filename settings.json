@@ -13,5 +13,7 @@
   "l2d_red_blue_max": 25,
   "l2d_red_green_max": 48,
   "auto_update_index": true,
-  "proxy": ""
+  "proxy": "",
+  "probe_span": 100,
+  "probe_segments": 3
 }
