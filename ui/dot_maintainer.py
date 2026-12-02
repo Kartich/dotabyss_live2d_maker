@@ -18,6 +18,7 @@ from parallel_utils import IO_WORKERS, CPU_WORKERS
 from catalog_asset_tool import DEFAULT_CATALOG_URL, parse_catalog_url, build_catalog_records, character_bundle_names
 from resource_table_store import save_resource_tables, load_table_payload, ADDED_JSON as ADDED_TABLE_JSON
 import net_fetch
+import catalog_probe
 
 APP_TITLE = 'Dot 离线资源维护器'
 CONFIG_PATH = TOOL_DIR / 'settings.json'
@@ -65,6 +66,16 @@ class App(tk.Tk):
         self.version_var=tk.StringVar(value=version_initial)
         self.catalog_url_status_var=tk.StringVar(value=(f"已识别版本 {version_initial}，Bundle 地址：{parsed_initial.get('base_url','')}" if parsed_initial else '请输入完整的 catalog_1.bin 下载地址。'))
         self.catalog_base_url=parsed_initial.get('base_url','')
+        # 版本探测：起点默认当前版本，结束留空＝起点+跨度。版本号稀疏，
+        # 所以要探一段并取最大命中，范围允许手动改。
+        self.probe_start_var=tk.StringVar(value=version_initial if str(version_initial).isdigit() else '')
+        self.probe_end_var=tk.StringVar(value='')
+        try: _probe_span=int(self.config_data.get('probe_span',100) or 100)
+        except Exception: _probe_span=100
+        self.probe_span_var=tk.IntVar(value=max(10,min(2000,_probe_span)))
+        try: _probe_segments=int(self.config_data.get('probe_segments',3) or 3)
+        except Exception: _probe_segments=3
+        self.probe_segments_var=tk.IntVar(value=max(1,min(8,_probe_segments)))
         self.asset_library_var=tk.StringVar(value=self.config_data.get('asset_library_root') or str(TOOL_DIR/'catalog_asset_library'))
         self.raw_bundle_root_var=tk.StringVar(value=self.config_data.get('raw_bundle_root') or str(TOOL_DIR/'raw_bundles'))
         self.resource_table_root_var=tk.StringVar(value=self.config_data.get('resource_table_root') or str(TOOL_DIR/'resource_tables'))
@@ -148,6 +159,8 @@ class App(tk.Tk):
             'l2d_red_green_max':max(0,min(64,int(self.l2d_red_green_max_var.get()))),
             'auto_update_index':bool(self.auto_index_var.get()),
             'proxy':self.proxy_var.get().strip(),
+            'probe_span':max(10,min(2000,int(self.probe_span_var.get() or 100))),
+            'probe_segments':max(1,min(8,int(self.probe_segments_var.get() or 3))),
         }
         try: CONFIG_PATH.write_text(json.dumps(data,ensure_ascii=False,indent=2),encoding='utf-8')
         except Exception: pass
@@ -485,6 +498,139 @@ class App(tk.Tk):
         self.catalog_url_status_var.set(f'Catalog 已下载并通过 Bundle 名称校验：{self.catalog_var.get()}')
         self.load_resource_table()
 
+    def probe_catalog_version(self):
+        """按给定范围探测 Catalog 地址，取范围内最新的可用版本。
+
+        版本号是稀疏的（14774 / 14794 / 14834 存在，14790 / 14793 / 14800 不存在），
+        所以只探「第一个命中就停」是不够的——默认从当前版本往后探一段，
+        范围内每一个版本号都会被请求到，最后取命中里最大的那个。
+        范围可以手动改，默认起点＝当前地址里的版本号。
+        """
+        if getattr(self, '_probe_running', False):
+            self._probe_cancel = True
+            self.probe_status_var.set('正在停止探测…')
+            return
+
+        # 起点：优先用输入框里填的；留空则取当前 Catalog 地址里的版本号
+        start_text = str(self.probe_start_var.get()).strip()
+        if not start_text:
+            try:
+                parsed = parse_catalog_url(self.catalog_url_var.get().strip())
+                start_text = str(parsed.get('version') or '').strip()
+            except Exception:
+                start_text = ''
+            if start_text:
+                self.probe_start_var.set(start_text)
+        if not start_text.isdigit():
+            self.probe_status_var.set('起始版本号需要是数字：填当前用的版本即可（例如 14794）。')
+            return
+
+        end_text = str(self.probe_end_var.get()).strip()
+        if end_text and not end_text.isdigit():
+            self.probe_status_var.set('结束版本号需要是数字，或留空自动取起始 + 跨度。')
+            return
+        try:
+            span = int(str(self.probe_span_var.get()).strip() or 0)
+        except Exception:
+            span = 0
+        if span <= 0:
+            span = catalog_probe.DEFAULT_SPAN
+        start_v = int(start_text)
+        end_v = int(end_text) if end_text else start_v + span
+        if end_v < start_v:
+            start_v, end_v = end_v, start_v
+
+        try:
+            segments = int(str(self.probe_segments_var.get()).strip() or 0)
+        except Exception:
+            segments = 0
+        segments = max(1, min(catalog_probe.MAX_SEGMENTS, segments or catalog_probe.DEFAULT_SEGMENTS))
+
+        self.proxy_var.set(self.proxy_var.get().strip())
+        net_fetch.set_proxy(self.proxy_var.get().strip() or None)
+
+        self._probe_running = True
+        self._probe_cancel = False
+        try:
+            self.probe_button.configure(text='取消探测')
+        except Exception:
+            pass
+        total = end_v - start_v + 1
+        self.probe_status_var.set(f'探测 {start_v}–{end_v}（{total} 个版本号，{segments} 段并发）…')
+
+        def on_step(version, kind, done, total_):
+            self.log_queue.put(('__probe_step__', version, kind, done, total_))
+
+        def work():
+            try:
+                result = catalog_probe.scan_range(
+                    start_v, end_v,
+                    segments=segments,
+                    on_step=on_step,
+                    should_stop=lambda: self._probe_cancel,
+                )
+            except Exception as exc:
+                self.log_queue.put(('__probe_done__', None, f'探测中断：{exc}'))
+                return
+            self.log_queue.put(('__probe_done__', result, ''))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _finish_probe(self, result, error):
+        """探测定案（主线程）。命中则写回地址并询问是否立刻下载。"""
+        self._probe_running = False
+        self._probe_cancel = False
+        try:
+            self.probe_button.configure(text='自动探测新版本')
+        except Exception:
+            pass
+        if error or result is None:
+            self.probe_status_var.set(error or '探测未完成。')
+            self._append(f'[探测] {error or "探测未完成"}\n', 'error')
+            return
+        if not result.found:
+            self.probe_status_var.set(result.reason + '。可以改大结束版本号后再试。')
+            self._append(f'[探测] {result.reason}\n', 'error')
+            return
+
+        old_version = ''
+        try:
+            old_version = str(parse_catalog_url(self.catalog_url_var.get()).get('version') or '')
+        except Exception:
+            pass
+        hits = getattr(result, 'hits', []) or []
+        hit_note = f'，范围内命中 {len(hits)} 个版本（{", ".join(v for v, _s in hits[:6])}）' if len(hits) > 1 else ''
+
+        if old_version == result.version:
+            # 起点就是最新版本：不要覆盖地址，也不要反复弹下载
+            summary = (f'当前已是最新版本 {result.version}'
+                       f'（已探测 {result.probed}/{result.total} 个版本号{hit_note}）')
+            self.probe_status_var.set(summary + '。')
+            self._append(f'[探测] {summary}\n', 'ok')
+            return
+
+        if old_version and old_version.isdigit() and int(result.version) < int(old_version):
+            # 用户给的区间比当前版本还旧：只报告，不改地址，免得误降级
+            summary = (f'范围内最新是 {result.version}，比当前使用的 {old_version} 更旧'
+                       f'（已探测 {result.probed}/{result.total} 个版本号{hit_note}）')
+            self.probe_status_var.set(summary + '。地址未改动。')
+            self._append(f'[探测] {summary}\n', 'error')
+            return
+
+        self.catalog_url_var.set(result.url)  # trace 会同步版本号与基础地址并落盘
+        self.probe_end_var.set(result.version)
+        size_mb = result.size / (1024 * 1024)
+        summary = (f'找到新版本 {result.version}（{size_mb:.1f} MB，'
+                   f'已探测 {result.probed}/{result.total} 个版本号{hit_note}）')
+        if old_version:
+            summary += f'，当前 {old_version}'
+        self.probe_status_var.set(summary + '。地址已填好，可以直接下载。')
+        self._append(f'[探测] {summary}\n[探测] {result.url}\n', 'ok')
+        if messagebox.askyesno('发现新版本',
+                               f'{summary}\n\n地址已自动填入。现在下载并更新 Catalog 吗？',
+                               parent=getattr(self, 'settings_window', None) or self):
+            self.download_catalog_from_url()
+
     def _resource_browser_ui(self,parent):
         outer=ttk.Frame(parent,style='Root.TFrame',padding=10); outer.pack(fill='both',expand=True)
         head=ttk.Frame(outer,style='Root.TFrame'); head.pack(fill='x')
@@ -810,8 +956,25 @@ class App(tk.Tk):
         ttk.Label(paths,text='完整 catalog_1.bin 下载地址',style='Card.TLabel').grid(row=5,column=0,sticky='w',pady=(14,5))
         ttk.Entry(paths,textvariable=self.catalog_url_var).grid(row=5,column=1,sticky='ew',padx=(10,8),pady=(14,5))
         ttk.Button(paths,text='解析地址',command=lambda:self._parse_catalog_url(show_error=True)).grid(row=5,column=2,pady=(14,5))
-        ttk.Button(paths,text='下载并更新 Catalog',command=self.download_catalog_from_url).grid(row=6,column=1,sticky='w',padx=(10,8),pady=(4,4))
-        ttk.Label(paths,textvariable=self.catalog_url_status_var,style='Muted.TLabel',wraplength=760).grid(row=7,column=0,columnspan=3,sticky='w',pady=(5,0))
+        actions=ttk.Frame(paths,style='Root.TFrame'); actions.grid(row=6,column=1,columnspan=2,sticky='w',padx=(10,8),pady=(4,4))
+        ttk.Button(actions,text='下载并更新 Catalog',command=self.download_catalog_from_url).pack(side='left')
+        self.probe_button=ttk.Button(actions,text='自动探测新版本',command=self.probe_catalog_version); self.probe_button.pack(side='left',padx=(8,0))
+        self.probe_status_var=tk.StringVar(value='')
+
+        probe=ttk.Frame(paths,style='Root.TFrame'); probe.grid(row=7,column=0,columnspan=3,sticky='w',pady=(4,0))
+        ttk.Label(probe,text='探测范围',style='Card.TLabel').pack(side='left')
+        ttk.Label(probe,text='起始',style='Muted.TLabel').pack(side='left',padx=(10,3))
+        ttk.Entry(probe,textvariable=self.probe_start_var,width=9).pack(side='left')
+        ttk.Label(probe,text='结束',style='Muted.TLabel').pack(side='left',padx=(8,3))
+        ttk.Entry(probe,textvariable=self.probe_end_var,width=9).pack(side='left')
+        ttk.Label(probe,text='跨度',style='Muted.TLabel').pack(side='left',padx=(8,3))
+        ttk.Spinbox(probe,from_=10,to=2000,increment=50,textvariable=self.probe_span_var,width=6).pack(side='left')
+        ttk.Label(probe,text='并发段数',style='Muted.TLabel').pack(side='left',padx=(8,3))
+        ttk.Spinbox(probe,from_=1,to=8,textvariable=self.probe_segments_var,width=4).pack(side='left')
+        ttk.Label(probe,text='结束留空＝起始+跨度',style='Muted.TLabel').pack(side='left',padx=(10,0))
+
+        ttk.Label(paths,textvariable=self.probe_status_var,style='Muted.TLabel',wraplength=760).grid(row=8,column=0,columnspan=3,sticky='w',pady=(2,0))
+        ttk.Label(paths,textvariable=self.catalog_url_status_var,style='Muted.TLabel',wraplength=760).grid(row=9,column=0,columnspan=3,sticky='w',pady=(5,0))
 
         ttk.Label(behavior,text='下载线程数（1–64）',style='Card.TLabel').grid(row=0,column=0,sticky='w',pady=(4,9))
         ttk.Spinbox(behavior,from_=1,to=64,textvariable=self.download_workers_var,width=8).grid(row=0,column=1,sticky='w',pady=(4,9))
@@ -1464,6 +1627,12 @@ class App(tk.Tk):
                     text=str(item[1] or '')
                     self.net_status_var.set(text)
                     self._append(f'[网络] {text}\n','ok' if text.startswith('可用') else 'error')
+                elif item[0]=='__probe_step__':
+                    version,kind,index,total=item[1],item[2],item[3],item[4]
+                    mark={'hit':'命中','miss':'无','error':'异常'}.get(kind,kind)
+                    self.probe_status_var.set(f'正在探测 {index}/{total}：版本 {version} → {mark}')
+                elif item[0]=='__probe_done__':
+                    self._finish_probe(item[1],item[2])
                 elif item[0]=='__resource_loaded__':
                     self.resource_loading=False
                     try: self.resource_load_button.configure(state='normal')

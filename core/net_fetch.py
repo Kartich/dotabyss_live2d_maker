@@ -213,12 +213,20 @@ class _UrllibResponse:
             pass
 
 
-def open_stream(url: str, headers: dict | None = None, timeout: int = DEFAULT_TIMEOUT):
+def open_stream(url: str, headers: dict | None = None, timeout: int = DEFAULT_TIMEOUT,
+                pinned_profile: bool = False):
     """Open `url` and return a streaming response.
 
     Tries browser-impersonated TLS first, retrying across profiles whenever the
     CDN answers 403 (the fingerprint-rejection status).  The first profile that
     is not rejected becomes the process-wide default for every later call.
+
+    ``pinned_profile=True`` sends exactly one request with the profile that is
+    already known to work (falling back to the first candidate when nothing is
+    learned yet) and never walks the rest.  Probing uses it so a single version
+    check costs one request instead of four — the CDN answers 403 both for a
+    rejected fingerprint and for a missing object, and cycling profiles would
+    multiply our request count for nothing.
     """
     headers = dict(headers or {})
     proxy = system_proxy()
@@ -226,7 +234,10 @@ def open_stream(url: str, headers: dict | None = None, timeout: int = DEFAULT_TI
     last_error = None
 
     if creq is not None:
-        for impersonate in _candidate_order():
+        order = _candidate_order()
+        if pinned_profile:
+            order = order[:1]
+        for impersonate in order:
             try:
                 sess = _session(proxy, impersonate)
                 resp = sess.get(url, headers=headers, stream=True, timeout=timeout,
@@ -243,6 +254,9 @@ def open_stream(url: str, headers: dict | None = None, timeout: int = DEFAULT_TI
                     resp.close()
                 except Exception:
                     pass
+                if pinned_profile:
+                    # Caller asked for exactly one attempt; report the status.
+                    raise last_error
                 continue
             if resp.status_code >= 400:
                 body = b''
