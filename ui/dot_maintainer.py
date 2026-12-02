@@ -588,6 +588,15 @@ class App(tk.Tk):
             self.probe_status_var.set(error or '探测未完成。')
             self._append(f'[探测] {error or "探测未完成"}\n', 'error')
             return
+        if getattr(result, 'cancelled', False):
+            # 用户中途点了取消：只报已经看到什么，不动地址
+            cancelled_note = f'已探测 {result.probed}/{result.total} 个版本号'
+            if result.hits:
+                cancelled_note += f'，已命中 {result.version}'
+            self.probe_status_var.set('已取消（' + cancelled_note + '）。地址未改动。')
+            self._append(f'[探测] 已取消，{cancelled_note}\n', 'error')
+            return
+
         if not result.found:
             self.probe_status_var.set(result.reason + '。可以改大结束版本号后再试。')
             self._append(f'[探测] {result.reason}\n', 'error')

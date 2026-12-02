@@ -214,7 +214,17 @@ def scan_range(start_version: str | int,
                     break
                 futures.append((version, pool.submit(probe_version, str(version))))
             for version, future in futures:
+                # 取消要在「已经提交、正在等待」这一层也生效，
+                # 否则请求一发完就再也停不下来了。
                 if stop_flag.is_set():
+                    future.cancel()
+                    continue
+                if should_stop is not None and should_stop():
+                    stop_flag.set()
+                    future.cancel()
+                    continue
+                if time.time() - started > time_budget:
+                    stop_flag.set()
                     future.cancel()
                     continue
                 try:
