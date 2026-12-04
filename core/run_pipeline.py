@@ -325,6 +325,10 @@ def stage_stand():
     print(f'>>> Stage 7: extract character stand portraits bundles={len(bundles)} workers={workers_for(len(bundles),cpu_bound=True)}')
     def one(bundle):
         try:
+            # UnityPy.load 对不存在的路径不报错，只返回空环境，后面会被误判成
+            # 「prefab 没有可解析的图像层」。这里先确认文件真的在。
+            if not bundle.is_file() or bundle.stat().st_size == 0:
+                raise RuntimeError(f'Bundle 文件缺失或为空：{bundle}')
             env=UnityPy.load(str(bundle)); process_stand_env(env,bundle); return bundle.name,None
         except Exception as exc: return bundle.name,exc
     if bundles:
